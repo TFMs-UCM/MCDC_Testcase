@@ -1,5 +1,7 @@
 # Baseline findings
 
+## Initial tests
+
 Results of running the inherited `generator.solve()` (from
 [`TGF-2023-24/testing-ai@pruebas`](https://github.com/TGF-2023-24/testing-ai/tree/pruebas),
 commit `3e56934`) before any changes, on Python 3.11 with
@@ -21,3 +23,5 @@ cases are marked `xfail` until they're fixed).
 
 See [`open-questions.md`](open-questions.md) for the scope decisions
 this implies.
+
+## Python expressions

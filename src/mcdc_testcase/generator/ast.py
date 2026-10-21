@@ -16,10 +16,10 @@ class ComparisonTransformer(ast.NodeTransformer):
             comparators = []
             for value in node.values:
                 if isinstance(value, ast.Compare):
-                    if len(value.ops) == 1 and isinstance(value.ops[0], ast.Lt) and isinstance(value.comparators[0], ast.Num) and value.comparators[0].n == 10:
+                    if len(value.ops) == 1 and isinstance(value.ops[0], ast.Lt) and isinstance(value.comparators[0], ast.Constant) and value.comparators[0].n == 10:
                         left = value.left.id
                         comparators.append(left)
-                    elif len(value.ops) == 1 and isinstance(value.ops[0], ast.Gt) and isinstance(value.comparators[0], ast.Num) and value.comparators[0].n == 10:
+                    elif len(value.ops) == 1 and isinstance(value.ops[0], ast.Gt) and isinstance(value.comparators[0], ast.Constant) and value.comparators[0].n == 10:
                         right = value.comparators[0].id
                         comparators.append(right)
                     else:

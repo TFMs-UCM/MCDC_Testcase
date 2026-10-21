@@ -16,10 +16,12 @@ import pytest
 pyeda = pytest.importorskip("pyeda")
 
 from mcdc_testcase.generator.generator import solve
+from mcdc_testcase.bdd_engine.path_search import LongestMayMerge
+
 
 
 def _solve(expression):
-    return solve(expression, reuse_h=False, rng=Random(0))
+    return solve(expression, reuse_h=LongestMayMerge, rng=Random(0))
 
 
 def test_single_condition():
