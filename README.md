@@ -20,14 +20,23 @@ for scope decisions still pending with tutors.
 
 ## What it does
 
-Given a boolean/numeric decision such as `(a > 10) & (b < 9)`, it:
+Given a decision written in Python, such as `n < 10 and not flag`, it:
 
-1. Parses the expression and abstracts each comparison ("condition")
-   into a boolean placeholder.
-2. Picks the boolean combinations of those placeholders required by
-   MC/DC.
-3. Solves each combination with an SMT solver to find concrete integer
-   values for the variables.
+1. Parses the expression
+   ([`parser/python_ast.py`](src/mcdc_testcase/parser/python_ast.py))
+   into a decision tree whose leaves are the conditions (`a0`, `a1`,
+   ...), and infers whether each variable is an integer or a boolean.
+2. Builds a BDD from the tree and picks the boolean combinations of the
+   conditions required by MC/DC.
+3. Solves each combination with an SMT solver to find concrete values
+   for the variables.
+
+Supported syntax: `and`/`or`/`not` (and `&`/`|` between booleans),
+comparisons `< <= > >= == !=` (chained ones like `0 < x < 10` count as
+two conditions), boolean variables, and linear integer arithmetic (`+`,
+`-`, `*` by a constant). Anything else (calls, floats, attributes, ...)
+is rejected with an `UnsupportedExpression` error naming the
+sub-expression.
 
 [`docs/baseline-findings.md`](docs/baseline-findings.md) documents what
 already works and what doesn't in the inherited engine, and
@@ -60,17 +69,36 @@ bundled `z3-solver` backend, which `pysmt` picks up automatically.
 ```python
 from random import Random
 from mcdc_testcase.generator.generator import solve
+from mcdc_testcase.bdd_engine.path_search import LongestMayMerge
 
-tests = solve("(a > 10) & (b < 9)", reuse_h=False, rng=Random(0))
+result = solve("n < 10 and flag", reuse_h=LongestMayMerge, rng=Random(0))
+result.tests      # [{"n": 10, "flag": True}, {"n": 9, "flag": False}, {"n": 9, "flag": True}]
+result.expected   # decision outcome of each test: [False, False, True]
+result.pairs      # independence pair per condition: {"a0": (0, 2), "a1": (1, 2)}
 ```
+
+`reuse_h` (default `LongestMayMerge`) is one of the pair-selection
+heuristic classes in
+[`bdd_engine/path_search.py`](src/mcdc_testcase/bdd_engine/path_search.py).
 
 ```python
 from mcdc_testcase.checker import check_mcdc
 
-report = check_mcdc("(a > 10) & (b < 9)", tests)
+report = check_mcdc("n < 10 and flag", result.tests)
 report["satisfied"]   # True/False
 report["conditions"]  # per-condition independence pair, or None
 ```
+
+### Web UI
+
+```bash
+pip install -e ".[ui]"
+mcdc-ui                  # or: python -m mcdc_testcase.app
+```
+
+Paste one decision per line (or upload a file such as
+[`examples/examples.txt`](examples/examples.txt)) to get the test
+cases, independence pairs and MC/DC check for each one.
 
 ## Tests
 
@@ -87,15 +115,16 @@ automatically if it isn't installed. Known baseline gaps are marked
 
 ```
 src/mcdc_testcase/
+├── parser/       # Python expression -> decision tree + atoms (pure, stdlib only)
 ├── bdd_engine/   # inherited MC/DC boolean engine
-├── generator/    # inherited: parses a decision, solves it via SMT
-├── sat_solver/   # inherited SMT solver helpers
-└── checker.py    # independent MC/DC checker for a set of tests
+├── generator/    # builds the BDD, runs the engine, solves via SMT (smt.py)
+├── sat_solver/   # inherited SMT solver helpers (currently unused)
+├── checker.py    # independent MC/DC checker for a set of tests
+└── app.py        # Gradio web UI
 examples/         # example decisions, incl. the TCAS-II expressions
 tests/            # pytest suite
 docs/             # meeting notes and design decisions
 ```
 
 ## License
-
-Not yet decided — see [`docs/open-questions.md`](docs/open-questions.md).
+BSD 2-Clause License.

@@ -1,152 +1,127 @@
 # -*- coding: utf-8 -*-
-# apt-get install gcc
-# apt-get install make
-# apt-get install libgmp3-dev
-# pip install pysmt
-# pysmt-install --check
-# pysmt-install --msat
+"""Generate MC/DC test cases for a decision written in Python.
 
-from mcdc_testcase.bdd_engine.path_search import run_one_pathsearch
-from mcdc_testcase.generator import logger
-
-from pyeda.boolalg.bdd import expr2bdd
-from pyeda.boolalg.expr import expr
+Pipeline:
+1. ``parser.python_ast`` turns the expression into a decision tree over
+   atoms ``a0, a1, ...`` plus the type of every variable.
+2. The tree is built directly as a pyeda BDD (no string round-trip).
+3. The BDD engine (``bdd_engine.path_search``) picks, for each atom, a
+   pair of boolean assignments that shows its independent effect.
+4. Each boolean assignment is solved with an SMT solver (z3 via pysmt)
+   to get concrete values for the program variables.
+"""
+from dataclasses import dataclass, field
 from random import Random
-import string
+from typing import Optional
 
-from pysmt.parsing import parse
-from pysmt.typing import INT, BOOL
-from pysmt.shortcuts import Symbol, Not, Solver
+from pyeda.boolalg import expr as pyeda_expr
+from pyeda.boolalg.bdd import expr2bdd
+from pysmt.environment import push_env, pop_env
+from pysmt.shortcuts import Not, Solver
 
-def solve(eq, reuse_h, rng, path_to_test = None):
-    # type: (str, callable, Random, _) -> list
+from mcdc_testcase.bdd_engine.path_search import run_one_pathsearch, LongestMayMerge
+from mcdc_testcase.generator import logger
+from mcdc_testcase.generator import smt
+from mcdc_testcase.parser import python_ast
+from mcdc_testcase.parser.python_ast import Decision, parse_decision
 
-    def cast(uniq_test):
-        # type: (list) -> iter
-        # unique_tests = [{a0: 0, a1: 0}, {a0: 1, a1: 1}, ...]
-        # test = {a0: 0, a1: 0} --> a0: pyeda.BDDNode
 
-        # Convert a0 (pyeda.BDDNode) to (pysmt.FNode) via string
-        new_uniq_test = []
-        for test in uniq_test:
-            new_test = dict()
-            for key, value in test.items():
-                new_test[str(key)] = value
-                # yield new_test
-            new_uniq_test.append(new_test)
+@dataclass
+class McdcResult:
+    decision: Decision
+    # Concrete inputs, e.g. [{"n": 10, "flag": True}, ...]
+    tests: list = field(default_factory=list)
+    # Condition values the engine asked for, e.g. [{"a0": False, "a1": True}, ...]
+    condition_values: list = field(default_factory=list)
+    # Expected decision outcome for each test.
+    expected: list = field(default_factory=list)
+    # Independence pair per atom: {"a0": (i, j)} where tests[i] makes the
+    # decision False and tests[j] makes it True.
+    pairs: dict = field(default_factory=dict)
 
-        # new_uniq_tests = [{"a0": 0, "a1": 0}, {"a0": 1, "a1": 1}, ...]
-        return new_uniq_test
 
-    def preprocess(test, decrypt_dict):
-        # type: (dict, dict) -> iter
-        # test = {a0: 0, a1: 0}
-        # decrypt_dict = {"a0": (1 <= h), "a1": (h <= 10)}
-        # new_test = {Not(1 <= h), Not(h <= 10)}
+def solve(expression, reuse_h=LongestMayMerge, rng=None):
+    # type: (str | Decision, type, Optional[Random]) -> McdcResult
+    """Generate an MC/DC test suite for ``expression``.
 
-        logger.debug("Test {0}".format(test))
-        logger.debug("Decrypt {0}".format(decrypt_dict))
-        new_test = []
-        for key, val in test.items():
-            if val == 1:
-                new_test.append(decrypt_dict[key])
-            else:
-                # val == 0
-                new_test.append(Not(decrypt_dict[key]))
+    ``reuse_h`` is one of the pair-selection heuristic classes in
+    ``bdd_engine.path_search``. Raises ``SyntaxError`` /
+    ``UnsupportedExpression`` for input the parser rejects and
+    ``ValueError`` for a decision that is always True or always False.
+    """
+    decision = expression if isinstance(expression, Decision) else parse_decision(expression)
+    rng = rng if rng is not None else Random(0)
 
-        logger.debug(f"Test {new_test} fullfils {test}")
-        return new_test
+    bdd = expr2bdd(_to_pyeda(decision.tree))
+    if bdd.is_zero() or bdd.is_one():
+        raise ValueError("decision `{0}` is always {1}, MC/DC is undefined".format(
+            decision.source, bdd.is_one()))
 
-    def sat_solve(test, variables):
-        # type: (iter, iter) -> dict
-        # test = iter of pysmt.fnode.FNode = [1 <= h, h >= 10, ...]
-        solution = dict()
-        with Solver(logic="QF_LIA") as solver:
-            for atom in test:
-                logger.debug(f"Adding assertion {atom} from {test}")
-                solver.add_assertion(atom)
-                # atom_vars = atom.get_free_variables()
-            solver_solve = solver.solve()
-            logger.debug(f"Solving {test} with {solver_solve}")
-            if not solver_solve:
-                logger.debug("Domain is not SAT!!!")
-                return 'UNSAT'
-                #exit()
-            if solver_solve:
-                for v in variables:
-                    solution[v] = solver.get_value(v)
-                    # logger.debug("{0} = {1}".format(v, solution[v]))
-            else:
-                logger.debug("No solution found")
-        logger.debug("Solution: {0}\n".format(solution))
-        # solution = {h: 10, ....}
-        return solution
+    test_case_pairs, _, uniq_test = run_one_pathsearch(bdd, reuse_h, rng)
 
-    # Replacement of integer expressions in equation by boolean expressions:
-    # Before:
-    #   equation = (1 <= h) & (10 >= h)
-    # After:
-    #   equation = a0 & a1
+    # [{a0 (BDDVariable): 0, ...}] -> [{"a0": False, ...}], in a stable order
+    order = [atom.name for atom in decision.atoms]
+    uniq_test = sorted(({str(k): bool(v) for k, v in test.items()} for test in uniq_test),
+                       key=lambda t: [t.get(name) for name in order])
+    index = {_key(test): i for i, test in enumerate(uniq_test)}
 
-    # Equation
-    # equation = "(1 <= h) & (10 >= h)".lower()
-    # formula = (1 <= h) & (10 >= h)
-    equation = eq.lower()
-    # Declare variables
-    # Let's assume that all the variables are Integers and are named with with alphabet letters
-    int_variables = [Symbol(s, INT) for s in string.ascii_lowercase]  # ['a', 'b', 'c', ...]
-    formula = parse(equation)
-
-    # Replace atoms by symbolic variables.
-    # E.g.:
-    #  - "(1 <= h)" by "a0"
-    #  - "(10 >= h)" by "a1"
-
-    atoms = list(formula.get_atoms())
-    logger.debug(f"Numerical atoms: {atoms}")
-
-    # Encrypt
-    # formula           = (1 <= h) & (h <= 10)
-    # abstract_formula  = a0 & a1
-    bool_variables = set(Symbol("a" + str(i), BOOL) for (i, a) in enumerate(atoms))
-    encrypt_dict = dict(zip(atoms, bool_variables))
-    abstract_formula = formula.substitute(encrypt_dict)
-    logger.debug(f"Boolean atoms: {abstract_formula.get_atoms()}")
-
-    # Convert formula to BDD (pyeda) format
-    f = expr(abstract_formula.serialize())
-    f = expr2bdd(f)
-
-    # Call to SETTA method / Compute the test case
-    # allKeys, plot_data, t_list = run_experiment((maxRounds, rngRounds), hs, tcasii.tcas, tcasii.tcas_num_cond, run_one_pathsearch)
-    test_case_pairs, num_test_cases, uniq_test = run_one_pathsearch(f, reuse_h, rng)
-
-    # Decrypt
-    # abstract_formula  = a0 & a1
-    # fp           = (1 <= h) & (h <= 10)
-    decrypt_dict = dict(zip(bool_variables, atoms))
-    decrypt_dict = {str(key): value for key, value in decrypt_dict.items()}
-
-    # Map atoms to tests
-    # unique_tests = [{a0: 0, a1: 0}, {a0: 1, a1: 1}, ...]
-    uniq_test = cast(uniq_test)
-    logger.debug(f"Decrypt dictionary: {decrypt_dict}")
+    pairs = {}
+    expected = [None] * len(uniq_test)  # type: list[Optional[bool]]
+    for condition, (path_false, path_true) in test_case_pairs.items():
+        i = index[_key({str(k): bool(v) for k, v in path_false.items()})]
+        j = index[_key({str(k): bool(v) for k, v in path_true.items()})]
+        pairs[str(condition)] = (i, j)
+        expected[i], expected[j] = False, True
     logger.debug(f"Boolean test cases: {uniq_test}")
 
-    solutions = []
-    for test in uniq_test:
-        # test = {"a0": 0, "a1": 0}
-        # logger.debug(f"Decrypting {test}")
-        test = preprocess(test, decrypt_dict)
-        # logger.debug(f"Into {test}")
+    # A fresh pysmt environment per call, so the same name can be INT
+    # in one decision and BOOL in another.
+    push_env()
+    try:
+        symbols = smt.declare(decision.variables)
+        formulas = {atom.name: smt.atom_to_smt(atom.node, symbols) for atom in decision.atoms}
+        tests = []
+        for test in uniq_test:
+            assertions = [formulas[name] if value else Not(formulas[name])
+                          for name, value in test.items()]
+            solution = _sat_solve(assertions, symbols)
+            if solution is None:
+                # Known baseline gap (issue #2): one infeasible
+                # combination discards the whole suite.
+                logger.debug(f"{test} is UNSAT, discarding all tests")
+                return McdcResult(decision=decision)
+            tests.append(solution)
+    finally:
+        pop_env()
 
-        if path_to_test is not None:
-            logger.debug("test: ", test, " path_to_test: ", path_to_test)
-        
-        # test = {Not(1 <= h), Not(h <= 10)}
-        sol = sat_solve(test, formula.get_free_variables())
-        if sol == 'UNSAT':
-            return []
-        solutions.append(sol)
+    return McdcResult(decision=decision, tests=tests, condition_values=uniq_test,
+                      expected=expected, pairs=pairs)
 
-    return solutions
+
+def _to_pyeda(tree):
+    # type: (object) -> pyeda_expr.Expression
+    if isinstance(tree, python_ast.Leaf):
+        return pyeda_expr.exprvar(tree.atom)
+    if isinstance(tree, python_ast.Not):
+        return pyeda_expr.Not(_to_pyeda(tree.operand))
+    if isinstance(tree, python_ast.And):
+        return pyeda_expr.And(*(_to_pyeda(t) for t in tree.operands))
+    if isinstance(tree, python_ast.Or):
+        return pyeda_expr.Or(*(_to_pyeda(t) for t in tree.operands))
+    raise TypeError("unknown decision tree node {0!r}".format(tree))
+
+
+def _key(test):
+    # type: (dict) -> frozenset
+    return frozenset(test.items())
+
+
+def _sat_solve(assertions, symbols):
+    # type: (list, dict) -> Optional[dict]
+    # Returns {"x": 5, "flag": True} or None if UNSAT.
+    with Solver(logic="QF_LIA") as solver:
+        for assertion in assertions:
+            solver.add_assertion(assertion)
+        if not solver.solve():
+            return None
+        return {name: solver.get_value(symbol).constant_value() for name, symbol in symbols.items()}
