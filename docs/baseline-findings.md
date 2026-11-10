@@ -24,6 +24,15 @@ cases are marked `xfail` until they're fixed).
 See [`open-questions.md`](open-questions.md) for the scope decisions
 this implies.
 
+See tests:
+```bash
+.venv\Scripts\python.exe -m pytest -v                      # every test, one line each, PASSED/XFAIL
+.venv\Scripts\python.exe -m pytest --collect-only -q       # just list the 45 tests
+.venv\Scripts\python.exe -m pytest tests\test_python_ast.py -v   # one file
+.venv\Scripts\python.exe -m pytest -k python_syntax -v     # by name
+.venv\Scripts\python.exe -m pytest -rx                     # show why the xfail fails
+```
+
 ## Python expressions
 
 Results after adding the Python front end (branch
