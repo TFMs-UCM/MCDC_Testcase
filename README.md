@@ -75,6 +75,10 @@ result = solve("n < 10 and flag", reuse_h=LongestMayMerge, rng=Random(0))
 result.tests      # [{"n": 10, "flag": True}, {"n": 9, "flag": False}, {"n": 9, "flag": True}]
 result.expected   # decision outcome of each test: [False, False, True]
 result.pairs      # independence pair per condition: {"a0": (0, 2), "a1": (1, 2)}
+
+result = solve("x > 5 and x < 3 or y > 1")
+result.untestable # conditions no pair of possible inputs can show, with the reason: {"a0": "...", "a1": "..."}
+result.impossible # ["no input makes `x > 5` True and `x < 3` True"]
 ```
 
 `reuse_h` (default `LongestMayMerge`) is one of the pair-selection

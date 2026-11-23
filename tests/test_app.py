@@ -21,9 +21,18 @@ def test_report_lists_tests_and_check_per_decision():
 
 
 def test_one_bad_decision_does_not_stop_the_others():
-    report = generate_report("(x = 0)\nlen(x) > 3\nx > 5 and x < 3 or y > 1\na or b")
+    report = generate_report("(x = 0)\nlen(x) > 3\n(x > 0) & (x < 0)\na or b")
 
     assert "Line 1: (x = 0)\n  Error: not a valid Python expression" in report
     assert "Line 2: len(x) > 3\n  Error: line 2, col 1: unsupported arithmetic" in report
-    assert "No test suite" in report
+    assert "Line 3: (x > 0) & (x < 0)\n  Error: decision `(x > 0) & (x < 0)` is always False" in report
     assert report.count("MC/DC check: satisfied") == 1
+
+
+def test_report_explains_dependent_conditions():
+    report = generate_report("x > 5 and x < 3 or y > 1")
+
+    assert "no input makes `x > 5` True and `x < 3` True" in report
+    assert "a0  x > 5: none, untestable: cannot be shown to affect the outcome on its own" in report
+    assert "a2  y > 1: T1 / T2" in report
+    assert "MC/DC check: satisfied (1 of 3 conditions covered, 2 untestable)" in report

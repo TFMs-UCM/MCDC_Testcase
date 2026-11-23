@@ -114,6 +114,7 @@ instead of being approximated:
 - **Dependent conditions** (issue #2): when one required combination is
   impossible (e.g. `x > 5` true and `x < 3` true), `solve()` still
   discards the whole suite. Kept as the only `xfail` test.
+  *Fixed afterwards, see [Dependent conditions](#dependent-conditions).*
 - **Boundary values**: z3 often happens to pick boundary values
   (`n=10`/`n=9` for `n < 10`), but nothing guarantees it, and `x == 5`
   only gets one neighbour.
@@ -122,3 +123,127 @@ instead of being approximated:
   step.
 
 Test suite: 44 passed, 1 xfailed (`pytest -rx`).
+
+## Dependent conditions
+
+Results after handling dependent conditions (branch
+`dependent-conditions`, November 2026).
+
+### The problem
+
+The BDD engine works on placeholders `a0, a1, …`, one per condition,
+and treats them as independent. Conditions that share variables are
+not: no integer makes both `x > 5` and `x < 3` true. When the engine
+asked for such a combination, the SMT query was UNSAT and `solve()`
+returned **no tests at all**. This happened even when every condition
+could be tested: for `(x > 5 and y) or (x < 3 and z)` every pair the
+engine proposes needs `x > 5` and `x < 3` together, although other,
+possible pairs exist for all four conditions.
+
+### How it works now
+
+1. **Which combinations can happen**
+   ([`generator/feasibility.py`](../src/mcdc_testcase/generator/feasibility.py)).
+   Conditions are grouped by shared variables (`x > 5` and `x < 3`
+   share `x`; `y > 1` is alone). For each group, every combination of
+   its condition values is checked with z3, and the possible ones form
+   a BDD over the placeholders: the *feasibility constraint* `C`. Only
+   conditions in the same group can constrain each other, so this costs
+   `2^size` queries per group, not `2^n` overall. The smallest
+   impossible combinations are kept to explain them
+   ("no input makes `x > 5` True and `x < 3` True").
+2. **A pair per condition, both of whose tests can happen**
+   (`_select_pairs` in
+   [`generator/generator.py`](../src/mcdc_testcase/generator/generator.py)).
+   For condition `c`, the pairs that exist are the assignments of the
+   other conditions where flipping `c` flips the decision (the Boolean
+   difference `∂D/∂c`) *and* both values of `c` are possible
+   (`C|c=0 ∧ C|c=1`), computed with BDD operations:
+   - the engine's pair is kept whenever both of its tests are possible,
+     so decisions without dependent conditions get exactly the engine's
+     suite as before;
+   - otherwise the pair is replaced, choosing among reuses of tests
+     already chosen and fresh pairs the one that adds the fewest new
+     tests, with a one-step lookahead over the conditions still to be
+     repaired;
+   - a condition with no possible pair is **untestable**, with a reason:
+     *redundant* (never changes the outcome, e.g. `b` in `a or (a and b)`),
+     *constant* (e.g. `x - x > 0` is always False), or *coupled*
+     (it cannot change without another condition sharing its variables
+     changing too).
+3. **Contradictory decisions.** If the decision is always False (or
+   always True) on every possible input, `solve()` raises `ValueError`
+   with an explanation, as it already did for syntactically constant
+   decisions.
+4. **Large groups.** Groups of more than 10 conditions sharing
+   variables only get pairwise constraints. Anything missed shows up
+   later as an UNSAT test; that combination is added to `C` and the
+   selection is redone (up to 50 times). Tests force this path to check
+   it gives the same results.
+
+`McdcResult` has two new fields: `untestable` (condition → reason) and
+`impossible` (the explained impossible combinations, informative: they
+are normal for ranges like `0 < x < 10`). The Gradio report shows both
+and states coverage as "covered of total, untestable".
+
+### Results
+
+Decisions that used to fail:
+
+| Decision | Before | Now |
+|---|---|---|
+| `x > 5 and x < 3 or y > 1` | no tests | 2 tests covering `y > 1`; `x > 5` and `x < 3` untestable (coupled) |
+| `(x > 5 and y) or (x < 3 and z)` | no tests | 5 tests, full MC/DC |
+| `(x > 2 and y > 2) or (x + y < 4 and z)` (only all three comparisons together are impossible) | no tests | 5 tests, full MC/DC |
+| `(x > 5 and y) or (5 < x and z)` | no tests | 3 tests; `x > 5` and `5 < x` untestable (the same condition written twice) |
+| `x - x > 0 or y` | no tests | 2 tests; `x - x > 0` untestable (always False) |
+| `((x > 0) & (y < 0)) & ((x < 0) & (y > 0))` | no tests | `ValueError`: always False for every possible input |
+| `a or (a and b)` | `b` silently without a pair | `b` reported untestable (redundant) |
+
+On 12 decisions with dependent conditions, the generated suite has the
+**minimum possible size** in all 12 (minimum computed by brute force
+over the possible combinations), every testable condition is covered
+according to `check_mcdc`, and generation takes 15–30 ms.
+
+Everything that worked before produces **exactly the same tests**:
+comparing against the previous version on all 35 expressions of
+`examples/` plus 5 extra cases, 30 of the 40 give identical results,
+including the TCAS-II variants. The other 10 are the 5 expressions the
+parser rejects (unchanged) and the 5 dependent-condition cases of the
+table above.
+
+Example report:
+
+```
+Line 1: x > 5 and x < 3 or y > 1
+  Impossible combinations (taken into account):
+    no input makes `x > 5` True and `x < 3` True
+  Test cases:
+    T1: x=0, y=1  ->  False
+    T2: x=0, y=2  ->  True
+  Independence pairs:
+    a0  x > 5: none, untestable: cannot be shown to affect the outcome on its own: wherever it would, it cannot change without `x < 3` changing too (shared variables)
+    a1  x < 3: none, untestable: cannot be shown to affect the outcome on its own: wherever it would, it cannot change without `x > 5` changing too (shared variables)
+    a2  y > 1: T1 / T2
+  MC/DC check: satisfied (1 of 3 conditions covered, 2 untestable)
+```
+
+### Limits
+
+- **Unique-cause only.** Coupled conditions (such as the same
+  condition written twice) are reported untestable; masking MC/DC,
+  which could cover some of them, is not attempted.
+- **The repair is greedy.** It reached the minimum on every case tried,
+  but nothing guarantees it in general.
+- **Group size.** Exact enumeration is exponential in the size of a
+  group of conditions sharing variables. Up to 10 is cheap; beyond that
+  the solver learns impossible combinations as it finds them.
+- **Equivalent conditions are not merged.** `x > 5` and `5 < x` are
+  still two conditions; the tool now explains why neither can be shown
+  instead of failing, but rewriting them into one would be better.
+
+Test suite: 62 passed (`pytest`), no `xfail` left. New tests:
+[`tests/test_feasibility.py`](../tests/test_feasibility.py) and the
+dependent-condition cases in
+[`tests/test_generator.py`](../tests/test_generator.py) and
+[`tests/test_app.py`](../tests/test_app.py).

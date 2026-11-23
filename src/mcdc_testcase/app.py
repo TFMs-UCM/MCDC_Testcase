@@ -53,24 +53,35 @@ def _report_one(lineno, expression):
     lines.append("  Variables: " + ", ".join(
         "{0}: {1}".format(name, typ) for name, typ in decision.variables.items()))
 
-    if not result.tests:
-        lines.append("  No test suite: some required combination of conditions is "
-                     "infeasible (dependent conditions, e.g. `x > 5 and x < 3`).")
-        return "\n".join(lines)
+    if result.impossible:
+        lines.append("  Impossible combinations (taken into account):")
+        lines += ["    " + text for text in result.impossible]
 
-    lines.append("  Test cases:")
-    for i, (test, expected) in enumerate(zip(result.tests, result.expected), start=1):
-        inputs = ", ".join("{0}={1}".format(name, value) for name, value in test.items())
-        lines.append("    T{0}: {1}  ->  {2}".format(i, inputs, expected))
+    if result.tests:
+        lines.append("  Test cases:")
+        for i, (test, expected) in enumerate(zip(result.tests, result.expected), start=1):
+            inputs = ", ".join("{0}={1}".format(name, value) for name, value in test.items())
+            lines.append("    T{0}: {1}  ->  {2}".format(i, inputs, expected))
+    else:
+        lines.append("  No test suite: no condition can be shown independently.")
 
     lines.append("  Independence pairs:")
     for atom in decision.atoms:
         pair = result.pairs.get(atom.name)
-        shown = "T{0} / T{1}".format(pair[0] + 1, pair[1] + 1) if pair else "none"
+        if pair:
+            shown = "T{0} / T{1}".format(pair[0] + 1, pair[1] + 1)
+        else:
+            shown = "none, untestable: " + result.untestable.get(atom.name, "no pair found")
         lines.append("    {0}  {1}: {2}".format(atom.name, atom.text, shown))
 
     check = check_mcdc(decision, result.tests)
-    lines.append("  MC/DC check: {0}".format("satisfied" if check["satisfied"] else "NOT satisfied"))
+    covered = sum(pair is not None for pair in check["conditions"].values())
+    testable = len(decision.atoms) - len(result.untestable)
+    verdict = "satisfied" if covered == testable else "NOT satisfied"
+    summary = "{0} of {1} conditions covered".format(covered, len(decision.atoms))
+    if result.untestable:
+        summary += ", {0} untestable".format(len(result.untestable))
+    lines.append("  MC/DC check: {0} ({1})".format(verdict, summary))
     return "\n".join(lines)
 
 
