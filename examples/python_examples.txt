@@ -27,8 +27,43 @@ x != 0 and -x < 5
 # --- Old syntax with & and | still works between booleans
 (a > 10) & (b < 9)
 
-# --- These are reported as errors on purpose
+# --- Dependent conditions (they share variables), all still testable.
+# The report lists the impossible combinations it avoided; each decision
+# gets the minimum n + 1 tests.
+# x > 5 and x < 3 can never both hold:
+(x > 5 and y) or (x < 3 and z)
+# no two comparisons conflict, only all three together:
+(x > 2 and y > 2) or (x + y < 4 and z)
+# a > b, b > c and c > a cannot all hold:
+(a > b and b > c) or (c > a and d)
+(x < 0 or x > 10) and (y > x or z)
+(x >= 1 and x <= 3) or (x >= 5 and x <= 7)
+0 < x < 10 and (x == 5 or y)
+(x == 0 or x == 1) and y < x
+
+# --- Realistic decisions with dependent conditions
+age >= 18 and age < 65 or vip
+temp > 30 or temp < 0 and heating
+amount > 0 and amount <= limit and balance - amount >= 0
+
+# --- Dependent conditions that cannot all be tested: the testable ones
+# get tests and each untestable one is reported with the reason.
+# x > 5 and x < 3 can never both hold, so both are dead (only y > 1 matters):
 x > 5 and x < 3 or y > 1
+# the same condition written two ways: they always change together:
+(x > 5 and y) or (5 < x and z)
+# x > 10 implies x > 5, so x > 10 never changes the outcome on its own:
+x > 10 or x > 5
+# x != 0 is implied by (x > 2 or x < -2):
+x != 0 and (x > 2 or x < -2) and flag
+# b is redundant: a or (a and b) is just a:
+a or (a and b)
+# x - x > 0 is always False:
+x - x > 0 or y
+
+# --- These are reported as errors on purpose
+# always False for every input: the conditions contradict each other
+((x > 0) & (y < 0)) & ((x < 0) & (y > 0))
 len(items) > 3
 x * y > 3
 price > 9.99
