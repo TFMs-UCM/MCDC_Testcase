@@ -3,7 +3,7 @@ import pytest
 
 pytest.importorskip("pyeda")
 
-from mcdc_testcase.app import generate_report, split_decisions
+from mcdc_testcase.app import generate_report, is_source_code, split_decisions
 
 
 def test_split_skips_blank_lines_and_comments():
@@ -36,3 +36,33 @@ def test_report_explains_dependent_conditions():
     assert "a0  x > 5: none, untestable: cannot be shown to affect the outcome on its own" in report
     assert "a2  y > 1: T1 / T2" in report
     assert "MC/DC check: satisfied (1 of 3 conditions covered, 2 untestable)" in report
+
+
+def test_python_code_is_reported_per_decision():
+    source = (
+        "def f(n: int, flag: bool, items):\n"
+        "    if n < 0:\n"
+        "        return 0\n"
+        "    y = n * 2\n"
+        "    if y < 20 and flag:\n"
+        "        return 1\n"
+        "    for item in items:\n"
+        "        if item > n:\n"
+        "            return 2\n"
+    )
+
+    report = generate_report(source)
+
+    assert "Function f, line 5 (if): y < 20 and flag" in report
+    assert "  Reached when: `not n < 0`" in report
+    assert "  Replaced: y = n * 2" in report
+    assert "  As a condition on the parameters: n * 2 < 20 and flag" in report
+    assert "  Other parameters (any value): items" in report
+    assert "  Reaches the decision: 3 of 3 tests" in report
+    assert ("Function f, line 8 (if): item > n\n"
+            "  Error: depends on `item`, which changes inside the loop at line 7") in report
+
+
+def test_text_without_functions_is_read_line_by_line():
+    assert not is_source_code("n < 10 and flag\nx > 0")
+    assert is_source_code("def f(x):\n    return x")

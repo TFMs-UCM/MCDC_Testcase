@@ -1,6 +1,6 @@
 import pytest
 
-from mcdc_testcase.checker import check_mcdc
+from mcdc_testcase.checker import check_mcdc, reaches
 
 
 def test_mcdc_satisfied_with_independence_pairs():
@@ -64,3 +64,10 @@ def test_chained_comparison_is_checked_as_two_conditions():
 def test_missing_variable_is_reported():
     with pytest.raises(ValueError, match="test case 0"):
         check_mcdc("a < 1 and b < 1", [{"a": 0}])
+
+
+def test_reaches_checks_every_path_condition():
+    tests = [{"x": 1, "y": 7}, {"x": 9, "y": 7}, {"x": 1, "y": 0}]
+
+    assert reaches(["x < 5", "not y == 0"], tests) == [True, False, False]
+    assert reaches([], tests) == [True, True, True]

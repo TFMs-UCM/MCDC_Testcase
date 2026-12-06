@@ -17,6 +17,7 @@ group.
 import ast
 import itertools
 from dataclasses import dataclass, field
+from typing import Optional
 
 from pyeda.boolalg.bdd import BDDONE, BDDZERO, BinaryDecisionDiagram, bddvar
 from pysmt.shortcuts import And, Not, Solver
@@ -70,18 +71,23 @@ def cube(row):
     return result
 
 
-def compute_feasibility(decision, formulas):
-    # type: (Decision, dict) -> Feasibility
+def compute_feasibility(decision, formulas, assumptions=None):
+    # type: (Decision, dict, Optional[list]) -> Feasibility
     """``formulas`` maps atom names to their pysmt formulas (built in the
-    current pysmt environment)."""
-    groups = _groups(decision)
+    current pysmt environment). ``assumptions`` are conditions every input
+    must also satisfy, as ``(variable names, pysmt formula)`` pairs, e.g.
+    what must hold to reach the decision; combinations they rule out
+    count as impossible."""
+    assumptions = list(assumptions or [])
+    groups = _groups(decision, assumptions)
     constraint, exact, impossible = BDDONE, True, []
     with Solver(logic="QF_LIA") as solver:
-        for group in groups:
+        for group, assumption_indices in groups:
+            extra = [assumptions[i][1] for i in assumption_indices]
             if len(group) <= MAX_EXACT_GROUP:
                 rows = [dict(zip(group, values))
                         for values in itertools.product([False, True], repeat=len(group))]
-                possible = [row for row in rows if _sat(solver, formulas, row)]
+                possible = [row for row in rows if _sat(solver, formulas, row, extra)]
                 group_constraint = BDDZERO
                 for row in possible:
                     group_constraint |= cube(row)
@@ -94,10 +100,11 @@ def compute_feasibility(decision, formulas):
                     for names in itertools.combinations(group, size):
                         for values in itertools.product([False, True], repeat=size):
                             row = dict(zip(names, values))
-                            if not _sat(solver, formulas, row):
+                            if not _sat(solver, formulas, row, extra):
                                 constraint &= ~cube(row)
                                 impossible.append(row)
-    return Feasibility(constraint=constraint, groups=groups, exact=exact, impossible=impossible)
+    return Feasibility(constraint=constraint, groups=[atoms for atoms, _ in groups],
+                       exact=exact, impossible=impossible)
 
 
 def describe(row, decision):
@@ -107,26 +114,34 @@ def describe(row, decision):
                         for name, value in row.items())
 
 
-def _groups(decision):
-    # type: (Decision) -> list
-    # Connected components of "shares a variable", in atom order.
-    variables = {atom.name: {n.id for n in ast.walk(atom.node) if isinstance(n, ast.Name)}
-                 for atom in decision.atoms}
-    groups = []
-    for atom in decision.atoms:
-        merged = [atom.name]
-        for group in [g for g in groups if any(variables[n] & variables[atom.name] for n in g)]:
-            groups.remove(group)
-            merged = group + merged
-        groups.append(merged)
+def _groups(decision, assumptions=()):
+    # type: (Decision, list) -> list
+    # Connected components of "shares a variable" over the atoms and the
+    # assumptions, in atom order: [(atom names, assumption indices)].
+    # Components with no atom are left out (solve() checks them as a whole).
+    items = [(("atom", atom.name), {n.id for n in ast.walk(atom.node) if isinstance(n, ast.Name)})
+             for atom in decision.atoms]
+    items += [(("assumption", i), set(names)) for i, (names, _) in enumerate(assumptions)]
+    components = []  # [(keys, variables)]
+    for key, names in items:
+        keys, variables = [key], set(names)
+        for component in [c for c in components if c[1] & names]:
+            components.remove(component)
+            keys, variables = component[0] + keys, component[1] | variables
+        components.append((keys, variables))
     order = [atom.name for atom in decision.atoms]
-    return sorted((sorted(g, key=order.index) for g in groups), key=lambda g: order.index(g[0]))
+    groups = []
+    for keys, _ in components:
+        atoms = sorted((k for kind, k in keys if kind == "atom"), key=order.index)
+        if atoms:
+            groups.append((atoms, sorted(k for kind, k in keys if kind == "assumption")))
+    return sorted(groups, key=lambda g: order.index(g[0][0]))
 
 
-def _sat(solver, formulas, row):
-    # type: (Solver, dict, dict) -> bool
+def _sat(solver, formulas, row, extra=()):
+    # type: (Solver, dict, dict, list) -> bool
     solver.push()
-    solver.add_assertion(And([formulas[n] if v else Not(formulas[n]) for n, v in row.items()]))
+    solver.add_assertion(And([formulas[n] if v else Not(formulas[n]) for n, v in row.items()] + list(extra)))
     result = solver.solve()
     solver.pop()
     return result

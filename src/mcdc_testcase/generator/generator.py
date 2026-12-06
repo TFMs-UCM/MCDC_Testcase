@@ -29,7 +29,7 @@ from mcdc_testcase.generator import logger
 from mcdc_testcase.generator import smt
 from mcdc_testcase.generator.feasibility import Feasibility, compute_feasibility, describe, point
 from mcdc_testcase.parser import python_ast
-from mcdc_testcase.parser.python_ast import Decision, parse_decision
+from mcdc_testcase.parser.python_ast import Decision, UnsupportedExpression, parse_decision
 
 # How many impossible combinations solve() may learn from the solver
 # before giving up. Only used when a group of conditions sharing variables
@@ -62,17 +62,27 @@ class McdcResult:
     impossible: list = field(default_factory=list)
 
 
-def solve(expression, reuse_h=LongestMayMerge, rng=None):
-    # type: (str | Decision, type, Optional[Random]) -> McdcResult
+def solve(expression, reuse_h=LongestMayMerge, rng=None, assume=(), types=None):
+    # type: (str | Decision, type, Optional[Random], tuple, Optional[dict]) -> McdcResult
     """Generate an MC/DC test suite for ``expression``.
 
     ``reuse_h`` is one of the pair-selection heuristic classes in
-    ``bdd_engine.path_search``. Raises ``SyntaxError`` /
-    ``UnsupportedExpression`` for input the parser rejects and
-    ``ValueError`` for a decision that is always True or always False
-    (syntactically, or because its conditions contradict each other).
+    ``bdd_engine.path_search``.
+
+    ``assume`` lists conditions every test must also satisfy (decisions
+    or expression strings), typically the path condition that makes a
+    decision inside a function reachable; their variables become part of
+    the tests. ``types`` gives known variable types (e.g. from parameter
+    annotations), checked against how the variables are used.
+
+    Raises ``SyntaxError`` / ``UnsupportedExpression`` for input the
+    parser rejects and ``ValueError`` for a decision that is always True
+    or always False (syntactically, or because its conditions contradict
+    each other) or that can never be reached.
     """
     decision = expression if isinstance(expression, Decision) else parse_decision(expression)
+    assume = [a if isinstance(a, Decision) else parse_decision(a) for a in assume]
+    variables = _variables(decision, assume, types or {})
     rng = rng if rng is not None else Random(0)
 
     bdd = expr2bdd(_to_pyeda(decision.tree))
@@ -84,15 +94,20 @@ def solve(expression, reuse_h=LongestMayMerge, rng=None):
     # in one decision and BOOL in another.
     push_env()
     try:
-        symbols = smt.declare(decision.variables)
+        symbols = smt.declare(variables)
         formulas = {atom.name: smt.atom_to_smt(atom.node, symbols) for atom in decision.atoms}
-        feasibility = compute_feasibility(decision, formulas)
-        _check_not_constant(decision, bdd, feasibility)
+        assumptions = [(set(a.variables), smt.decision_to_smt(a, symbols)) for a in assume]
+        required = [formula for _, formula in assumptions]
+        if required and _sat_solve(required, symbols) is None:
+            raise ValueError("decision `{0}` can never be reached: the conditions needed to "
+                             "reach it contradict each other".format(decision.source))
+        feasibility = compute_feasibility(decision, formulas, assumptions)
+        _check_not_constant(decision, bdd, feasibility, reached=bool(assume))
         engine_pairs = _engine_pairs(bdd, reuse_h, rng)
 
         order = [atom.name for atom in decision.atoms]
         for _ in range(MAX_LEARNED):
-            chosen, untestable = _select_pairs(decision, bdd, engine_pairs, feasibility)
+            chosen, untestable = _select_pairs(decision, bdd, engine_pairs, feasibility, reached=bool(assume))
             rows = sorted({_key(row): row for pair in chosen.values() for row in pair}.values(),
                           key=lambda row: [row[name] for name in order])
             logger.debug(f"Boolean test cases: {rows}")
@@ -100,7 +115,7 @@ def solve(expression, reuse_h=LongestMayMerge, rng=None):
             for row in rows:
                 assertions = [formulas[name] if value else Not(formulas[name])
                               for name, value in row.items()]
-                solution = _sat_solve(assertions, symbols)
+                solution = _sat_solve(assertions + required, symbols)
                 if solution is None:
                     rejected = row
                     break
@@ -125,15 +140,37 @@ def solve(expression, reuse_h=LongestMayMerge, rng=None):
                       pairs=pairs, untestable=untestable, impossible=impossible)
 
 
-def _check_not_constant(decision, bdd, feasibility):
-    # type: (Decision, BinaryDecisionDiagram, Feasibility) -> None
+def _variables(decision, assume, types):
+    # type: (Decision, list, dict) -> dict
+    # Types of every variable of the decision and the assumptions; a
+    # variable used as a number in one place and as a boolean in another,
+    # or contradicting its annotation, is an error.
+    kinds = {"int": "a number", "bool": "a boolean"}
+    merged = dict(decision.variables)
+    for condition in assume:
+        for name, typ in condition.variables.items():
+            if merged.setdefault(name, typ) != typ:
+                raise UnsupportedExpression(
+                    "`{0}` is used as {1} in the decision but as {2} in a condition needed "
+                    "to reach it".format(name, kinds[merged[name]], kinds[typ]))
+    for name, typ in types.items():
+        if name in merged and merged[name] != typ:
+            raise UnsupportedExpression("`{0}` is annotated `{1}` but used as {2}".format(
+                name, typ, kinds[merged[name]]))
+    return merged
+
+
+def _check_not_constant(decision, bdd, feasibility, reached=False):
+    # type: (Decision, BinaryDecisionDiagram, Feasibility, bool) -> None
     # The decision may be constant only on the inputs that can happen,
-    # e.g. ((x > 0) and (y < 0)) and ((x < 0) and (y > 0)).
+    # e.g. ((x > 0) and (y < 0)) and ((x < 0) and (y > 0)), or, inside a
+    # function, on the inputs that reach it.
     for outcome, rest in ((False, bdd), (True, ~bdd)):
         if (rest & feasibility.constraint).is_zero():
-            raise ValueError("decision `{0}` is always {1} for every possible input "
-                             "(its conditions contradict each other), MC/DC is undefined"
-                             .format(decision.source, outcome))
+            why = ("for every input that reaches it" if reached else
+                   "for every possible input (its conditions contradict each other)")
+            raise ValueError("decision `{0}` is always {1} {2}, MC/DC is undefined"
+                             .format(decision.source, outcome, why))
 
 
 def _engine_pairs(bdd, reuse_h, rng):
@@ -144,8 +181,8 @@ def _engine_pairs(bdd, reuse_h, rng):
             for condition, pair in test_case_pairs.items()}
 
 
-def _select_pairs(decision, bdd, engine_pairs, feasibility):
-    # type: (Decision, BinaryDecisionDiagram, dict, Feasibility) -> tuple
+def _select_pairs(decision, bdd, engine_pairs, feasibility, reached=False):
+    # type: (Decision, BinaryDecisionDiagram, dict, Feasibility, bool) -> tuple
     """One unique-cause pair per atom whose two rows are both possible.
 
     Returns ``(chosen, untestable)``: ``chosen`` maps an atom to its
@@ -177,7 +214,7 @@ def _select_pairs(decision, bdd, engine_pairs, feasibility):
         both = feasibility.constraint.restrict({var: 0}) & feasibility.constraint.restrict({var: 1})
         candidates = flips & both
         if candidates.is_zero():
-            untestable[name] = _untestable_reason(name, decision, feasibility)
+            untestable[name] = _untestable_reason(name, decision, feasibility, reached)
             continue
         others = _from_engine(name, names, candidates, engine_pairs.get(name))
         if others is None:
@@ -263,14 +300,18 @@ def _complete(fixed, candidates, names, name):
     return others
 
 
-def _untestable_reason(name, decision, feasibility):
-    # type: (str, Decision, Feasibility) -> str
+def _untestable_reason(name, decision, feasibility, reached=False):
+    # type: (str, Decision, Feasibility, bool) -> str
     constraint, var = feasibility.constraint, bddvar(name)
     for value in (True, False):
         if constraint.restrict({var: int(not value)}).is_zero():
-            return "is always {0} for every input".format(value)
+            return "is always {0} for every {1}".format(
+                value, "input that reaches the decision" if reached else "possible input")
     others = ", ".join("`{0}`".format(decision.atom(n).text)
                        for n in feasibility.group_of(name) if n != name)
+    if not others:  # coupled only through the conditions needed to reach the decision
+        return ("cannot be shown to affect the outcome on its own among the inputs that "
+                "reach the decision")
     return ("cannot be shown to affect the outcome on its own: wherever it would, "
             "it cannot change without {0} changing too (shared variables)".format(others))
 
