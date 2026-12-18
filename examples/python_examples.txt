@@ -1,0 +1,36 @@
+# Decisions in Python syntax, one per line. Upload this file in the UI
+# (mcdc-ui) or paste any line. Lines starting with # are ignored.
+
+# --- Single conditions
+n < 10
+count >= 100
+flag
+
+# --- and / or / not
+n < 10 and flag
+a == 3 or not b
+not (x > 0 and y > 0)
+(a < 10) and ((b < 1) or (c < 1)) and ((d > 10) or (e < 12))
+
+# --- Chained comparisons (count as two conditions)
+0 < x < 10
+lo <= value <= hi
+
+# --- Linear integer arithmetic (+, -, * by a constant, unary minus)
+a + b < 10 and b < 9
+2 * speed - limit > 0 or emergency
+x != 0 and -x < 5
+
+# --- Same condition twice is one condition
+(x > 5 and y) or (x > 5 and z)
+
+# --- Old syntax with & and | still works between booleans
+(a > 10) & (b < 9)
+
+# --- These are reported as errors on purpose
+x > 5 and x < 3 or y > 1
+len(items) > 3
+x * y > 3
+price > 9.99
+x is None
+x > 1 and x

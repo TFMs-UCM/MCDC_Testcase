@@ -22,6 +22,12 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+ui = [
+    "gradio>=6",
+]
+
+[project.scripts]
+mcdc-ui = "mcdc_testcase.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

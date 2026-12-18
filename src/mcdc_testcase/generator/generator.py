@@ -1,152 +1,304 @@
 # -*- coding: utf-8 -*-
-# apt-get install gcc
-# apt-get install make
-# apt-get install libgmp3-dev
-# pip install pysmt
-# pysmt-install --check
-# pysmt-install --msat
+"""Generate MC/DC test cases for a decision written in Python.
 
-from mcdc_testcase.bdd_engine.path_search import run_one_pathsearch
-from mcdc_testcase.generator import logger
-
-from pyeda.boolalg.bdd import expr2bdd
-from pyeda.boolalg.expr import expr
+Pipeline:
+1. ``parser.python_ast`` turns the expression into a decision tree over
+   atoms ``a0, a1, ...`` plus the type of every variable.
+2. The tree is built directly as a pyeda BDD (no string round-trip).
+3. ``feasibility`` asks the SMT solver which combinations of atom values
+   can actually happen (``x > 5`` and ``x < 3`` cannot both be true).
+4. The BDD engine (``bdd_engine.path_search``) picks, for each atom, a
+   pair of boolean assignments that shows its independent effect. Pairs
+   that need an impossible combination are replaced by possible ones;
+   atoms with no possible pair are reported as untestable.
+5. Each boolean assignment is solved with an SMT solver (z3 via pysmt)
+   to get concrete values for the program variables.
+"""
+import itertools
+from dataclasses import dataclass, field
 from random import Random
-import string
+from typing import Iterator, Optional
 
-from pysmt.parsing import parse
-from pysmt.typing import INT, BOOL
-from pysmt.shortcuts import Symbol, Not, Solver
+from pyeda.boolalg import expr as pyeda_expr
+from pyeda.boolalg.bdd import BinaryDecisionDiagram, bddvar, expr2bdd
+from pysmt.environment import push_env, pop_env
+from pysmt.shortcuts import Not, Solver
 
-def solve(eq, reuse_h, rng, path_to_test = None):
-    # type: (str, callable, Random, _) -> list
+from mcdc_testcase.bdd_engine.path_search import run_one_pathsearch, LongestMayMerge
+from mcdc_testcase.generator import logger
+from mcdc_testcase.generator import smt
+from mcdc_testcase.generator.feasibility import Feasibility, compute_feasibility, describe, point
+from mcdc_testcase.parser import python_ast
+from mcdc_testcase.parser.python_ast import Decision, parse_decision
 
-    def cast(uniq_test):
-        # type: (list) -> iter
-        # unique_tests = [{a0: 0, a1: 0}, {a0: 1, a1: 1}, ...]
-        # test = {a0: 0, a1: 0} --> a0: pyeda.BDDNode
+# How many impossible combinations solve() may learn from the solver
+# before giving up. Only used when a group of conditions sharing variables
+# was too large to enumerate exactly (see feasibility.MAX_EXACT_GROUP).
+MAX_LEARNED = 50
 
-        # Convert a0 (pyeda.BDDNode) to (pysmt.FNode) via string
-        new_uniq_test = []
-        for test in uniq_test:
-            new_test = dict()
-            for key, value in test.items():
-                new_test[str(key)] = value
-                # yield new_test
-            new_uniq_test.append(new_test)
+# Fresh pairs considered per condition when repairing (they are scored by
+# how many other repairs could reuse their rows).
+MAX_FRESH_OPTIONS = 256
 
-        # new_uniq_tests = [{"a0": 0, "a1": 0}, {"a0": 1, "a1": 1}, ...]
-        return new_uniq_test
 
-    def preprocess(test, decrypt_dict):
-        # type: (dict, dict) -> iter
-        # test = {a0: 0, a1: 0}
-        # decrypt_dict = {"a0": (1 <= h), "a1": (h <= 10)}
-        # new_test = {Not(1 <= h), Not(h <= 10)}
+@dataclass
+class McdcResult:
+    decision: Decision
+    # Concrete inputs, e.g. [{"n": 10, "flag": True}, ...]
+    tests: list = field(default_factory=list)
+    # Condition values of each test, e.g. [{"a0": False, "a1": True}, ...]
+    condition_values: list = field(default_factory=list)
+    # Expected decision outcome for each test.
+    expected: list = field(default_factory=list)
+    # Independence pair per atom: {"a0": (i, j)} where tests[i] makes the
+    # decision False and tests[j] makes it True.
+    pairs: dict = field(default_factory=dict)
+    # Atoms that no pair of possible inputs can show, with the reason:
+    # {"a0": "is always False for every input"}.
+    untestable: dict = field(default_factory=dict)
+    # Combinations of condition values no input can produce (minimal ones),
+    # e.g. ["no input makes `x > 5` True and `x < 3` True"]. Informative:
+    # normal for ranges like `0 < x < 10`; problems show up in `untestable`.
+    impossible: list = field(default_factory=list)
 
-        logger.debug("Test {0}".format(test))
-        logger.debug("Decrypt {0}".format(decrypt_dict))
-        new_test = []
-        for key, val in test.items():
-            if val == 1:
-                new_test.append(decrypt_dict[key])
-            else:
-                # val == 0
-                new_test.append(Not(decrypt_dict[key]))
 
-        logger.debug(f"Test {new_test} fullfils {test}")
-        return new_test
+def solve(expression, reuse_h=LongestMayMerge, rng=None):
+    # type: (str | Decision, type, Optional[Random]) -> McdcResult
+    """Generate an MC/DC test suite for ``expression``.
 
-    def sat_solve(test, variables):
-        # type: (iter, iter) -> dict
-        # test = iter of pysmt.fnode.FNode = [1 <= h, h >= 10, ...]
-        solution = dict()
-        with Solver(logic="QF_LIA") as solver:
-            for atom in test:
-                logger.debug(f"Adding assertion {atom} from {test}")
-                solver.add_assertion(atom)
-                # atom_vars = atom.get_free_variables()
-            solver_solve = solver.solve()
-            logger.debug(f"Solving {test} with {solver_solve}")
-            if not solver_solve:
-                logger.debug("Domain is not SAT!!!")
-                return 'UNSAT'
-                #exit()
-            if solver_solve:
-                for v in variables:
-                    solution[v] = solver.get_value(v)
-                    # logger.debug("{0} = {1}".format(v, solution[v]))
-            else:
-                logger.debug("No solution found")
-        logger.debug("Solution: {0}\n".format(solution))
-        # solution = {h: 10, ....}
-        return solution
+    ``reuse_h`` is one of the pair-selection heuristic classes in
+    ``bdd_engine.path_search``. Raises ``SyntaxError`` /
+    ``UnsupportedExpression`` for input the parser rejects and
+    ``ValueError`` for a decision that is always True or always False
+    (syntactically, or because its conditions contradict each other).
+    """
+    decision = expression if isinstance(expression, Decision) else parse_decision(expression)
+    rng = rng if rng is not None else Random(0)
 
-    # Replacement of integer expressions in equation by boolean expressions:
-    # Before:
-    #   equation = (1 <= h) & (10 >= h)
-    # After:
-    #   equation = a0 & a1
+    bdd = expr2bdd(_to_pyeda(decision.tree))
+    if bdd.is_zero() or bdd.is_one():
+        raise ValueError("decision `{0}` is always {1}, MC/DC is undefined".format(
+            decision.source, bdd.is_one()))
 
-    # Equation
-    # equation = "(1 <= h) & (10 >= h)".lower()
-    # formula = (1 <= h) & (10 >= h)
-    equation = eq.lower()
-    # Declare variables
-    # Let's assume that all the variables are Integers and are named with with alphabet letters
-    int_variables = [Symbol(s, INT) for s in string.ascii_lowercase]  # ['a', 'b', 'c', ...]
-    formula = parse(equation)
+    # A fresh pysmt environment per call, so the same name can be INT
+    # in one decision and BOOL in another.
+    push_env()
+    try:
+        symbols = smt.declare(decision.variables)
+        formulas = {atom.name: smt.atom_to_smt(atom.node, symbols) for atom in decision.atoms}
+        feasibility = compute_feasibility(decision, formulas)
+        _check_not_constant(decision, bdd, feasibility)
+        engine_pairs = _engine_pairs(bdd, reuse_h, rng)
 
-    # Replace atoms by symbolic variables.
-    # E.g.:
-    #  - "(1 <= h)" by "a0"
-    #  - "(10 >= h)" by "a1"
+        order = [atom.name for atom in decision.atoms]
+        for _ in range(MAX_LEARNED):
+            chosen, untestable = _select_pairs(decision, bdd, engine_pairs, feasibility)
+            rows = sorted({_key(row): row for pair in chosen.values() for row in pair}.values(),
+                          key=lambda row: [row[name] for name in order])
+            logger.debug(f"Boolean test cases: {rows}")
+            tests, rejected = [], None
+            for row in rows:
+                assertions = [formulas[name] if value else Not(formulas[name])
+                              for name, value in row.items()]
+                solution = _sat_solve(assertions, symbols)
+                if solution is None:
+                    rejected = row
+                    break
+                tests.append(solution)
+            if rejected is None:
+                break
+            # Only reachable when feasibility is not exact: learn and retry.
+            logger.debug(f"{rejected} is UNSAT, forbidding it")
+            feasibility.forbid(rejected)
+        else:
+            raise RuntimeError("no possible inputs found for `{0}` after {1} attempts".format(
+                decision.source, MAX_LEARNED))
+    finally:
+        pop_env()
 
-    atoms = list(formula.get_atoms())
-    logger.debug(f"Numerical atoms: {atoms}")
+    index = {_key(row): i for i, row in enumerate(rows)}
+    pairs = {name: (index[_key(row_false)], index[_key(row_true)])
+             for name, (row_false, row_true) in chosen.items()}
+    expected = [bdd.restrict(point(row)).is_one() for row in rows]
+    impossible = ["no input makes " + describe(row, decision) for row in feasibility.impossible]
+    return McdcResult(decision=decision, tests=tests, condition_values=rows, expected=expected,
+                      pairs=pairs, untestable=untestable, impossible=impossible)
 
-    # Encrypt
-    # formula           = (1 <= h) & (h <= 10)
-    # abstract_formula  = a0 & a1
-    bool_variables = set(Symbol("a" + str(i), BOOL) for (i, a) in enumerate(atoms))
-    encrypt_dict = dict(zip(atoms, bool_variables))
-    abstract_formula = formula.substitute(encrypt_dict)
-    logger.debug(f"Boolean atoms: {abstract_formula.get_atoms()}")
 
-    # Convert formula to BDD (pyeda) format
-    f = expr(abstract_formula.serialize())
-    f = expr2bdd(f)
+def _check_not_constant(decision, bdd, feasibility):
+    # type: (Decision, BinaryDecisionDiagram, Feasibility) -> None
+    # The decision may be constant only on the inputs that can happen,
+    # e.g. ((x > 0) and (y < 0)) and ((x < 0) and (y > 0)).
+    for outcome, rest in ((False, bdd), (True, ~bdd)):
+        if (rest & feasibility.constraint).is_zero():
+            raise ValueError("decision `{0}` is always {1} for every possible input "
+                             "(its conditions contradict each other), MC/DC is undefined"
+                             .format(decision.source, outcome))
 
-    # Call to SETTA method / Compute the test case
-    # allKeys, plot_data, t_list = run_experiment((maxRounds, rngRounds), hs, tcasii.tcas, tcasii.tcas_num_cond, run_one_pathsearch)
-    test_case_pairs, num_test_cases, uniq_test = run_one_pathsearch(f, reuse_h, rng)
 
-    # Decrypt
-    # abstract_formula  = a0 & a1
-    # fp           = (1 <= h) & (h <= 10)
-    decrypt_dict = dict(zip(bool_variables, atoms))
-    decrypt_dict = {str(key): value for key, value in decrypt_dict.items()}
+def _engine_pairs(bdd, reuse_h, rng):
+    # type: (BinaryDecisionDiagram, type, Random) -> dict
+    # {"a0": ({"a0": False, "a1": True}, {"a0": True, "a1": True})}, false outcome first.
+    test_case_pairs, _, _ = run_one_pathsearch(bdd, reuse_h, rng)
+    return {str(condition): tuple({str(k): bool(v) for k, v in path.items()} for path in pair)
+            for condition, pair in test_case_pairs.items()}
 
-    # Map atoms to tests
-    # unique_tests = [{a0: 0, a1: 0}, {a0: 1, a1: 1}, ...]
-    uniq_test = cast(uniq_test)
-    logger.debug(f"Decrypt dictionary: {decrypt_dict}")
-    logger.debug(f"Boolean test cases: {uniq_test}")
 
-    solutions = []
-    for test in uniq_test:
-        # test = {"a0": 0, "a1": 0}
-        # logger.debug(f"Decrypting {test}")
-        test = preprocess(test, decrypt_dict)
-        # logger.debug(f"Into {test}")
+def _select_pairs(decision, bdd, engine_pairs, feasibility):
+    # type: (Decision, BinaryDecisionDiagram, dict, Feasibility) -> tuple
+    """One unique-cause pair per atom whose two rows are both possible.
 
-        if path_to_test is not None:
-            logger.debug("test: ", test, " path_to_test: ", path_to_test)
-        
-        # test = {Not(1 <= h), Not(h <= 10)}
-        sol = sat_solve(test, formula.get_free_variables())
-        if sol == 'UNSAT':
-            return []
-        solutions.append(sol)
+    Returns ``(chosen, untestable)``: ``chosen`` maps an atom to its
+    ``(row_false, row_true)``, rows giving a value to every atom;
+    ``untestable`` maps atoms without a possible pair to the reason.
+    """
+    names = [atom.name for atom in decision.atoms]
+    chosen, untestable, rows, to_repair = {}, {}, [], {}
 
-    return solutions
+    def choose(name, others):
+        pair = [{n: others[n] if n != name else value for n in names} for value in (False, True)]
+        if bdd.restrict(point(pair[0])).is_one():
+            pair.reverse()
+        for row in pair:
+            if row not in rows:
+                rows.append(row)
+        chosen[name] = tuple(pair)
+
+    # Pass 1: keep the engine's pair wherever both of its rows can happen
+    # (so decisions without dependent conditions keep the engine's suite).
+    for name in names:
+        var = bddvar(name)
+        # ∂D/∂c: values of the other atoms for which flipping c flips D.
+        flips = bdd.restrict({var: 1}) ^ bdd.restrict({var: 0})
+        if flips.is_zero():
+            untestable[name] = "never changes the outcome of the decision (redundant condition)"
+            continue
+        # ... and for which both values of c can actually happen.
+        both = feasibility.constraint.restrict({var: 0}) & feasibility.constraint.restrict({var: 1})
+        candidates = flips & both
+        if candidates.is_zero():
+            untestable[name] = _untestable_reason(name, decision, feasibility)
+            continue
+        others = _from_engine(name, names, candidates, engine_pairs.get(name))
+        if others is None:
+            to_repair[name] = candidates
+        else:
+            choose(name, others)
+
+    # Pass 2: replace the impossible ones. Pick the pair that minimises the
+    # new rows it adds plus an estimate of what the remaining repairs will
+    # still need once its rows exist (a one-step lookahead).
+    pending = dict(to_repair)
+    for name, candidates in to_repair.items():
+        del pending[name]
+        best = min(_options(name, names, candidates, rows),
+                   key=lambda option: option[0] + _lookahead(name, option[1], pending, rows))
+        choose(name, best[1])
+    return chosen, untestable
+
+
+def _options(name, names, candidates, rows):
+    # type: (str, list, BinaryDecisionDiagram, list) -> Iterator[tuple]
+    # (new rows needed, values of the other atoms) for possible pairs of `name`.
+    for row in rows:
+        others = {n: v for n, v in row.items() if n != name}
+        if candidates.restrict(point(others)).is_one():
+            yield _new_rows(row, name, rows), others
+    for others in itertools.islice(_assignments(candidates, names, name), MAX_FRESH_OPTIONS):
+        yield 2, others
+
+
+def _new_rows(row, name, rows):
+    # type: (dict, str, list) -> int
+    # Rows to add for the pair of `name` built on `row` (which is in `rows`).
+    return 0 if dict(row, **{name: not row[name]}) in rows else 1
+
+
+def _assignments(candidates, names, name):
+    # type: (BinaryDecisionDiagram, list, str) -> Iterator[dict]
+    # Every assignment of the atoms other than `name` that `candidates` allows.
+    for partial in candidates.satisfy_all():
+        partial = {str(k): bool(v) for k, v in partial.items()}
+        free = [n for n in names if n != name and n not in partial]
+        for values in itertools.product([False, True], repeat=len(free)):
+            yield dict(partial, **dict(zip(free, values)))
+
+
+def _lookahead(name, others, pending, rows):
+    # type: (str, dict, dict, list) -> int
+    # New rows the pending repairs would need if this pair were chosen,
+    # each counted on its own: 0 or 1 when reusing a row, 2 otherwise.
+    extended = rows + [row for row in (dict(others, **{name: v}) for v in (False, True))
+                       if row not in rows]
+    total = 0
+    for other, candidates in pending.items():
+        costs = [_new_rows(row, other, extended) for row in extended
+                 if candidates.restrict(point({n: v for n, v in row.items() if n != other})).is_one()]
+        total += min(costs, default=2)
+    return total
+
+
+def _from_engine(name, names, candidates, engine_pair):
+    # type: (str, list, BinaryDecisionDiagram, Optional[tuple]) -> Optional[dict]
+    # Values of the other atoms in the engine's pair for `name`, if possible.
+    if engine_pair is None:
+        return None
+    others = {n: v for n, v in engine_pair[0].items() if n != name}
+    rest = candidates.restrict(point(others))
+    if rest.is_zero():
+        return None
+    # The engine leaves out atoms the decision does not depend on.
+    return _complete(others, rest, names, name)
+
+
+def _complete(fixed, candidates, names, name):
+    # type: (dict, BinaryDecisionDiagram, list, str) -> dict
+    # Extend `fixed` to all atoms but `name` inside `candidates`; atoms the
+    # BDD does not mention can take any value, so they get False.
+    others = dict(fixed)
+    others.update({str(k): bool(v) for k, v in (candidates.satisfy_one() or {}).items()})
+    for n in names:
+        if n != name and n not in others:
+            others[n] = False
+    return others
+
+
+def _untestable_reason(name, decision, feasibility):
+    # type: (str, Decision, Feasibility) -> str
+    constraint, var = feasibility.constraint, bddvar(name)
+    for value in (True, False):
+        if constraint.restrict({var: int(not value)}).is_zero():
+            return "is always {0} for every input".format(value)
+    others = ", ".join("`{0}`".format(decision.atom(n).text)
+                       for n in feasibility.group_of(name) if n != name)
+    return ("cannot be shown to affect the outcome on its own: wherever it would, "
+            "it cannot change without {0} changing too (shared variables)".format(others))
+
+
+def _to_pyeda(tree):
+    # type: (object) -> pyeda_expr.Expression
+    if isinstance(tree, python_ast.Leaf):
+        return pyeda_expr.exprvar(tree.atom)
+    if isinstance(tree, python_ast.Not):
+        return pyeda_expr.Not(_to_pyeda(tree.operand))
+    if isinstance(tree, python_ast.And):
+        return pyeda_expr.And(*(_to_pyeda(t) for t in tree.operands))
+    if isinstance(tree, python_ast.Or):
+        return pyeda_expr.Or(*(_to_pyeda(t) for t in tree.operands))
+    raise TypeError("unknown decision tree node {0!r}".format(tree))
+
+
+def _key(test):
+    # type: (dict) -> frozenset
+    return frozenset(test.items())
+
+
+def _sat_solve(assertions, symbols):
+    # type: (list, dict) -> Optional[dict]
+    # Returns {"x": 5, "flag": True} or None if UNSAT.
+    with Solver(logic="QF_LIA") as solver:
+        for assertion in assertions:
+            solver.add_assertion(assertion)
+        if not solver.solve():
+            return None
+        return {name: solver.get_value(symbol).constant_value() for name, symbol in symbols.items()}
