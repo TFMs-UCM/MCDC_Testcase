@@ -95,7 +95,7 @@ def test_redundant_condition_is_untestable():
 
 def test_condition_that_never_changes_is_untestable():
     result = _assert_mcdc_for_testable("x - x > 0 or y", untestable=["x - x > 0"])
-    assert result.untestable["a0"] == "is always False for every input"
+    assert result.untestable["a0"] == "is always False for every possible input"
 
 
 def test_contradictory_decision_is_rejected():

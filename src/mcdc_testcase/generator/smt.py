@@ -8,6 +8,7 @@ Only covers the linear integer arithmetic subset accepted by
 import ast
 
 from pysmt.shortcuts import Symbol, Int, Plus, Minus, Times, LT, LE, GT, GE, Equals, NotEquals
+from pysmt.shortcuts import And as SmtAnd, Not as SmtNot, Or as SmtOr
 from pysmt.typing import INT, BOOL
 
 from mcdc_testcase.parser import python_ast
@@ -29,6 +30,22 @@ def declare(variables):
     # type: (dict) -> dict
     # {"x": "int", "flag": "bool"} -> {"x": Symbol(x, INT), "flag": Symbol(flag, BOOL)}
     return {name: Symbol(name, _TYPES[typ]) for name, typ in variables.items()}
+
+
+def decision_to_smt(decision, symbols):
+    # type: (python_ast.Decision, dict) -> object
+    # The whole decision as one formula (used for path conditions).
+    atoms = {atom.name: atom_to_smt(atom.node, symbols) for atom in decision.atoms}
+
+    def build(tree):
+        if isinstance(tree, python_ast.Leaf):
+            return atoms[tree.atom]
+        if isinstance(tree, python_ast.Not):
+            return SmtNot(build(tree.operand))
+        operands = [build(t) for t in tree.operands]
+        return SmtAnd(operands) if isinstance(tree, python_ast.And) else SmtOr(operands)
+
+    return build(decision.tree)
 
 
 def atom_to_smt(node, symbols):

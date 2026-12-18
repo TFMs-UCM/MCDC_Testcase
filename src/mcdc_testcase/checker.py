@@ -12,6 +12,7 @@ by Python itself (not through the SMT translation or the BDD engine),
 so it can validate test suites regardless of how they were produced.
 """
 import ast
+import copy
 
 from mcdc_testcase.parser.python_ast import Decision, parse_decision
 
@@ -45,12 +46,26 @@ def check_mcdc(expression, test_cases):
     }
 
 
+def reaches(path, test_cases):
+    # type: (list, list) -> list
+    """For each test case, whether it satisfies every condition in
+    ``path`` (decisions or expression strings), e.g. what must hold to
+    reach a decision inside a function. Evaluated by Python, like the rest
+    of the checker."""
+    results = [True] * len(test_cases)
+    for condition in path:
+        node = (condition if isinstance(condition, Decision) else parse_decision(condition)).node
+        results = [r and v for r, v in zip(results, _evaluate_all(node, test_cases))]
+    return results
+
+
 def _evaluate_all(node, test_cases):
     # type: (ast.expr, list) -> list
     # The parser only accepts names, integer constants, arithmetic,
     # comparisons and boolean operators, so evaluating without builtins
     # can't run anything else.
-    code = compile(ast.Expression(body=node), "<decision>", "eval")
+    expression = ast.fix_missing_locations(ast.Expression(body=copy.deepcopy(node)))
+    code = compile(expression, "<decision>", "eval")
     values = []
     for i, test in enumerate(test_cases):
         try:

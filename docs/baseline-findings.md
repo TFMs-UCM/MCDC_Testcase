@@ -247,3 +247,121 @@ Test suite: 62 passed (`pytest`), no `xfail` left. New tests:
 dependent-condition cases in
 [`tests/test_generator.py`](../tests/test_generator.py) and
 [`tests/test_app.py`](../tests/test_app.py).
+
+## Decisions in functions (`if`/`elif`/`while`)
+
+Results after supporting whole functions (December 2026).
+
+### The problem
+
+Until now the input was one decision per line. Real decisions live in
+functions, and a test can only choose the function's **parameters**:
+
+```python
+def classify(n: int, flag: bool):
+    if n < 0:
+        return "negative"
+    y = n * 2
+    if n > 100:
+        return "big"
+    elif y < 20 and flag:      # uses the local y; reached only if n >= 0 and n <= 100
+        ...
+```
+
+Two things are needed for each decision: express it over the parameters
+(`y < 20 and flag` is `n * 2 < 20 and flag`), and choose inputs that
+actually **reach** it (here `not n < 0` and `not n > 100`). A test that
+never reaches the decision proves nothing about it.
+
+### How it works
+
+1. **Extraction**
+   ([`parser/extract.py`](../src/mcdc_testcase/parser/extract.py), pure
+   `ast`, no solver). Walks every function, method and nested function
+   statement by statement, keeping two things:
+   - **what each local is worth**: `y = n * 2` records `y ↦ n * 2`;
+     `y += 1` gives `n * 2 + 1`; reassigning a parameter (`n = n + 1`)
+     works too; module constants (`LIMIT = 100`) are replaced. A local
+     assigned inside a branch, a loop, a `try`, by unpacking, etc. is
+     marked **untraceable**, with the reason;
+   - **the path condition**: what must be true at each point. Entering
+     an `if` adds its test (or its negation in the `else`); an `if` whose
+     body always leaves (`return`, `raise`, `break`, `continue`) adds the
+     negated test to everything after it (this is how `elif` chains and
+     guard clauses work); `assert c` adds `c`; when both branches of an
+     `if` fall through after adding conditions, the path becomes
+     "(true branch's conditions) or (false branch's conditions)".
+
+   For every `if`, `elif` and `while` test it records the decision
+   rewritten over the parameters, the path condition, the substitutions
+   made and the parameter types from annotations (`n: int`). If the
+   decision uses something untraceable, a non-parameter (global) or
+   unsupported syntax, it records the reason instead. Path conditions
+   that cannot be modelled are kept as **notes** rather than silently
+   dropped.
+2. **Generation under the path condition** (`solve(decision,
+   assume=path, types=...)`). The path condition joins the feasibility
+   constraint: it is grouped with the conditions it shares variables with
+   and every combination check includes it, so combinations that cannot
+   happen *where the decision is* count as impossible. Every SMT query
+   for a test also includes it, so every test satisfies it. Its
+   variables become part of the tests. If the path condition itself is
+   impossible the decision is unreachable (`ValueError`).
+3. **Checking.** `checker.reaches(path, tests)` evaluates the path with
+   Python (not the solver), and the report states "Reaches the decision:
+   k of n tests". The UI accepts a whole module: when the input defines
+   functions, it reports every decision of every function.
+
+`while` decisions are tested on their **first** evaluation, with the
+values from before the loop; inside a loop, variables changed by the loop
+are untraceable.
+
+### Results
+
+Verified by **running the real functions**: each generated test is
+executed with the decision's `if`/`while` instrumented, and must reach
+it with the expected outcome. On a sample module and on
+[`examples/python_functions.py`](../examples/python_functions.py),
+**54 executed tests, 0 mismatches** (now part of the test suite,
+[`tests/test_functions.py`](../tests/test_functions.py)).
+
+| Situation | Result |
+|---|---|
+| guard `if n < 0: return` before the decision | path `not n < 0`; every test has `n >= 0` |
+| `elif` after an `if` that returns | path includes the negated earlier tests |
+| local `y = n * 2`, `y += 1`, reassigned parameter | replaced; decision over parameters |
+| module constant `LIMIT = 100` | replaced by `100` |
+| `assert amount > 0` before the decision | becomes part of the path |
+| branches that both fall through after nested returns | exact "or" of both branches' conditions |
+| `x > 20` after `if x > 10: return` | `x > 20` untestable: "always False for every input that reaches the decision"; the other conditions still covered |
+| `if x < 3` inside `if x > 5` | error: always False for every input that reaches it |
+| local changed in a loop, loop variable, unpacking | error naming the variable and why |
+| guard with unsupported syntax (`len(items) > 3`) | note: not modelled, tests may not reach |
+| parameter annotated `int` but used as a boolean | error |
+
+Decisions written one per line behave as before: of the 51 expressions in
+`examples/`, 49 give identical results; the other two differ only in a
+reworded reason and in z3 choosing another valid value for one test.
+
+### Limits
+
+- **Straight-line locals only.** A local assigned in a branch or a loop
+  makes the decisions that use it unsupported. Handling those needs
+  symbolic execution of the branches (one value per path).
+- **Loops.** Only the first evaluation of a `while` is tested; decisions
+  inside a loop that depend on what the loop changes are not supported;
+  `for` loops are not unrolled.
+- **Not modelled, reported as notes:** `except` handlers (which
+  exceptions lead there), `match` cases, path conditions using
+  unsupported syntax.
+- **Outside the subset** (calls, attributes, `self.x`, `is None`,
+  floats, strings), as for single expressions: reported per decision.
+- **Function calls are not followed:** the path is computed within one
+  function.
+
+Test suite: 83 passed. New tests:
+[`tests/test_extract.py`](../tests/test_extract.py) (extraction, pure),
+[`tests/test_functions.py`](../tests/test_functions.py) (generation and
+execution), plus cases in
+[`tests/test_checker.py`](../tests/test_checker.py) and
+[`tests/test_app.py`](../tests/test_app.py).

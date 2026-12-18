@@ -100,9 +100,27 @@ pip install -e ".[ui]"
 mcdc-ui                  # or: python -m mcdc_testcase.app
 ```
 
-Paste one decision per line (or upload a file such as
-[`examples/examples.txt`](examples/examples.txt)) to get the test
-cases, independence pairs and MC/DC check for each one.
+Paste or upload Python functions (e.g.
+[`examples/python_functions.py`](examples/python_functions.py)): every
+`if`/`elif`/`while` decision gets test inputs for the function's
+parameters, chosen so that execution reaches the decision. Or paste one
+decision per line (e.g. [`examples/examples.txt`](examples/examples.txt)).
+Each decision gets its test cases, independence pairs and MC/DC check.
+
+### Decisions in functions
+
+```python
+from mcdc_testcase.parser.extract import extract_decisions
+from mcdc_testcase.generator.generator import solve
+
+for found in extract_decisions(source):        # every if/elif/while, in source order
+    if found.decision is not None:             # otherwise found.error says why
+        result = solve(found.decision, assume=found.path, types=found.types)
+```
+
+`found.decision` is the condition rewritten over the parameters (locals
+assigned before it are replaced); `found.path` is what must hold to reach
+it; `found.notes` lists parts of that path that could not be modelled.
 
 ## Tests
 
